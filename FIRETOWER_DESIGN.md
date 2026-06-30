@@ -4,11 +4,22 @@
 
 **The Hard Way: FireTower** is a 3D firefighting + tower-sim game built on **ActionEngineJS**. The player controls a firefighter who uses his "natural source" (urine stream) to extinguish fires in a procedurally generated high-rise building. A SimTower-style simulation runs in the background — tenants move in, fires start, cells burn, renovations happen. The player's only job: hose down fires for a high score before the building falls.
 
+**Fidelity note — what is ported vs. new.** The original `game.js` is a single-player 2D arcade game with a **fixed 7-floor × 7-window** building, civilian/princess window occupants only, instant point-aim hosing, and a per-shot PE cost. This 3D translation faithfully ports the **scoring values, combo math, hero ranks, loss conditions, the 3-princess rescue, and the bird/vendor/debris hazards** (see corrected constants). It intentionally ADDS, as new 3D design — not as ports of original mechanics:
+- A SimTower-style background sim (20 tenant types, renovations, moving trucks, evacuees)
+- Floor selection + a growing building (5→10 floors) — the original has no floor movement and a fixed count
+- A parabolic gravity-arc hose (original is instant point-aim)
+- 2-player P2P co-op with downed/revive (original is single-player; original "grounded" KO does not end the game by itself)
+
+Where this doc ports a value, it matches `game.js`; where it adds a system, it is labeled new.
+
 **Key technologies used:**
 - `ActionRenderer3D` — all 3D rendering
 - `ActionPhysicsWorld3D` — building collision, debris
 - `GeometryBuilder` — procedural building mesh generation
-- `ActionSprite3D` — effects only (fire, smoke, particles, text labels)
+- `ActionSprite3D` — image-based effects only (fire, smoke, particles). NOTE: it requires
+  `base64Data` and has NO text/font API — floating text ("Thank You!", "Thanks, honey!",
+  names) must be drawn on the 2D `guiCanvas` overlay (project world→screen) or pre-rendered
+  to a base64 image, NOT via ActionSprite3D directly.
 - Custom GLSL shader via `ProgramManager` — per-window fire
 - `ActionNetManagerP2P` — P2P room joining
 - `ActionSim*` (Client/Server/Transports) — authoritative 2-player co-op
@@ -20,7 +31,7 @@
 ## 1. FILE STRUCTURE
 
 ```
-C:\git copy folder\the fireman\
+thehardwaygitcopy\   (engine vendored at .\actionengine)
 ├── index.html                             ← add new script loads
 │
 ├── firetower/
@@ -47,6 +58,11 @@ C:\git copy folder\the fireman\
 
 All constants go in `Constants.js` (shared across files) OR at the top of each file as `const` blocks.
 
+**Module model — IMPORTANT.** ActionEngineJS is loaded as **plain global scripts** (no ES modules); `demo.js` uses bare globals like `Vector3`, `GeometryBuilder`, `ActionRenderer3D` with no `import`. The `export const` syntax shown in this doc is illustrative only. Pick ONE of:
+- Load the firetower files as `<script type="module">` and use real `import`/`export` (engine files stay as classic global scripts — modules can read globals), OR
+- Drop the `export` keywords and declare constants as plain globals like the engine does.
+Do **not** mix `export` into a classic `<script>` — that is a syntax error.
+
 ---
 
 ## 2. CONSTANTS (Constants.js)
@@ -64,12 +80,14 @@ export const GRID_ROWS = 5;                // cells per column (depth)
 export const WINDOW_WIDTH = 4.5;
 export const WINDOW_HEIGHT = 5;
 export const WINDOW_OFFSET_Y = 1.5;        // window start above floor
+export const BUILDING_FRONT_Z = -12;       // fixed Z the firefighter stands at (in front of facade)
 
 // ===== CHARACTER =====
 export const MOVEMENT_SPEED = 25;          // units/sec
 export const HP_MAX = 100;
 export const PE_MAX = 100;
-export const HOSE_COST_PER_SEC = 5;        // PE/sec while firing
+export const HOSE_COST_PER_SHOT = 5;       // PE per shot (original: flat 5 per tap, NOT per-second drain)
+export const HOSE_COOLDOWN = 0.25;         // seconds between shots (original _hoseCd)
 export const DOWNED_BLEEDOUT_TIME = 30;    // seconds
 export const DOWNED_REVIVE_TIME = 3;       // seconds to revive teammate
 export const DOWNED_REVIVE_HP = 25;        // HP restored on revive
@@ -77,7 +95,8 @@ export const DOWNED_REVIVE_RADIUS = 4;     // interaction range
 
 // ===== HOSE =====
 export const HOSE_GRAVITY = 9.8;
-export const HOSE_MAX_DISTANCE = 40;
+export const HOSE_SPEED = 28;              // nozzle exit speed (units/sec) — sets arc reach
+export const HOSE_MAX_DISTANCE = 40;       // max horizontal reach (hit gating)
 export const AIM_SPEED = 1.5;              // rad/s
 export const AIM_MIN_ANGLE = 0;            // radians
 export const AIM_MAX_ANGLE = Math.PI / 2;
@@ -91,24 +110,27 @@ export const FIRE_SPREAD_CHANCE = 0.3;         // per adjacent cell
 export const FIRE_GROWTH_RATE = 0.05;          // intensity/sec
 export const FIRE_EXTINGUISH_RATE = 0.5;       // intensity reduction per dt while hosing
 export const RENOVATION_TIME = 8;              // sim-seconds
-export const SIM_TICK_RATE = 2;                // sim ticks per real second
+// NOTE: the sim is stepped once per physics fixed-tick (SimulationManager.tick(dt)),
+// not on a separate clock — there is no independent sim tick rate.
 
 // ===== DEBRIS =====
-export const DEBRIS_SPAWN_INTERVAL_BASE = 3;           // seconds between debris (escalates)
-export const DEBRIS_SPAWN_INTERVAL_MIN = 0.8;          // fastest debris rate
-export const DEBRIS_DAMAGE = 10;                        // HP lost on hit
-export const DEBRIS_STUN_DURATION = 1.5;               // seconds stunned
+export const DEBRIS_SPAWN_INTERVAL_BASE = 2.5;         // seconds between debris (matches original, escalates)
+export const DEBRIS_SPAWN_INTERVAL_MIN = 1.0;          // fastest debris rate (matches original)
+export const DEBRIS_DAMAGE = 20;                        // HP lost on hit (matches original)
+export const DEBRIS_STUN_DURATION = 1.0;               // seconds stunned (matches original)
 export const DEBRIS_SCORE_PENALTY = -50;                // score penalty on hit
 export const DEBRIS_FALL_SPEED = 15;
 
 // ===== BEER VENDOR =====
-export const VENDOR_SPAWN_INTERVAL = 30;     // seconds between vendor visits
+export const VENDOR_SPAWN_INTERVAL_MIN = 25;  // original respawn is 25 + rand*20 (~25-45s)
+export const VENDOR_SPAWN_INTERVAL_RAND = 20;
 export const VENDOR_WALK_SPEED = 8;
 export const BEER_COST = 100;                // score cost
 export const BEER_PE_RESTORE = 100;          // PE restored
 
 // ===== BIRDS =====
-export const BIRD_SPAWN_INTERVAL = 8;        // seconds between birds
+export const BIRD_SPAWN_INTERVAL_MIN = 3;    // original is 3 + rand*5 (~3-8s)
+export const BIRD_SPAWN_INTERVAL_RAND = 5;
 export const BIRD_FLY_SPEED = 12;
 export const BIRD_ALTITUDE_VARIANCE = 10;    // random height offset
 
@@ -123,11 +145,16 @@ export const SCORE_PRINCESS_RESCUED = 500;
 export const SCORE_BIRD_SAVED = 50;
 export const SCORE_BEER_CAN = 200;
 export const COMBO_BONUS_INTERVAL = 3;
+export const COMBO_TIER_BONUS = 25;          // flat bonus per combo tier (original: floor(combo/3)*25)
 
 // ===== CAMERA =====
-export const CAMERA_BASE_DISTANCE = 100;
-export const CAMERA_DISTANCE_PER_FLOOR = 8;
-export const CAMERA_YAW = 0.4;
+// NOTE: ActionCamera derives its view purely from `position` → `target` (its
+// `yaw`/`pitch` fields are NOT used by getViewMatrix(), and there is no `distance`
+// field). So these are inputs to OUR _updateCamera(), which must compute and assign
+// camera.position and camera.target itself (see demo.js: camera.position/target).
+export const CAMERA_BASE_DISTANCE = 100;     // how far back along the view dir we place position
+export const CAMERA_DISTANCE_PER_FLOOR = 8;  // pull back as the building grows
+export const CAMERA_YAW = 0.4;               // used by us to build the offset vector, not set on camera
 export const CAMERA_PITCH = -0.6;
 export const CAMERA_HEIGHT_OFFSET = 20;
 
@@ -155,7 +182,11 @@ Implemented as string state machine in Game's `action_update()`.
 
 ## 4. CHARACTER CONTROLLER (FirefighterController.js)
 
-Implements the **ActionSim entity interface**: `beginStep(cmd, dt)` / `endStep(dt)` / `getState()` / `setState()` / `captureRenderState()` / `renderEye(alpha)`.
+Implements the **ActionSim entity interface**. The real contract (verified against
+`ActionSimServer`/`ActionSimClient`): the server calls `beginStep(cmd, dt)`, `endStep(dt)`,
+`getState()`; the client also calls `setState(state)` plus optional `beginResim()`/`endResim()`.
+`captureRenderState()`/`renderEye(alpha)` are **NOT** called by the engine — drop them or treat
+them as our own render helpers, not engine hooks.
 
 ### Movement
 - **X axis only**: left/right along building front
@@ -190,11 +221,16 @@ Implements the **ActionSim entity interface**: `beginStep(cmd, dt)` / `endStep(d
 
 ### Hose Raycast (`endStep`)
 Each physics tick while firing:
-1. Compute parabolic arc from firefighter origin (groin-level) at `aimAngle`
-2. Sample points along arc with `HOSE_GRAVITY` applied each step
+1. Compute parabolic arc from firefighter origin (groin-level) at `aimAngle`, using
+   the SAME projectile equations as `HoseVisual` (launch speed `HOSE_SPEED`, gravity
+   `HOSE_GRAVITY`, marched over flight time `tau` — not raw distance)
+2. Sample points along the arc; stop once horizontal reach exceeds `HOSE_MAX_DISTANCE`
 3. At each sample point, check if any `BuildingWindow` at that (x, y) is within hit radius
 4. On hit: call `window.extinguish(dt)` — reduce fire intensity
-5. Drain PE: `pe -= HOSE_COST_PER_SEC * dt`
+5. Drain PE per shot (matching original): the hose fires in discrete shots gated by
+   `HOSE_COOLDOWN` (0.25s). Each shot requires `pe >= HOSE_COST_PER_SHOT` and deducts
+   `HOSE_COST_PER_SHOT` (5). This is NOT a continuous per-second drain — track a
+   `hoseCd` timer and only fire (and only charge PE) when it elapses.
 
 ---
 
@@ -213,7 +249,7 @@ generate(seed, floorCount) {
     const builder = new GeometryBuilder();
     
     for (let f = 0; f < floorCount; f++) {
-        const grid = new FloorGrid(GRID_COLS, GRID_ROWS);
+        const grid = new FloorGrid(GRID_COLS, GRID_ROWS, f);
         
         // Carve structural elements (elevator shaft, stairwell)
         // Positions vary per seed
@@ -248,8 +284,13 @@ generate(seed, floorCount) {
 ```javascript
 class FloorGrid {
     constructor(cols, rows, floorNumber) {
-        this.cells = []; // GridCell[cols][rows]
         this.floorNumber = floorNumber;
+        // GridCell[cols][rows]; each cell is constructed with this floorNumber
+        this.cells = [];
+        for (let x = 0; x < cols; x++) {
+            this.cells[x] = [];
+            for (let z = 0; z < rows; z++) this.cells[x][z] = new GridCell(x, z, floorNumber);
+        }
     }
     
     get occupiedCells() { /* all cells with occupant !== null && !burned */ }
@@ -263,9 +304,10 @@ class FloorGrid {
 ### GridCell
 ```javascript
 class GridCell {
-    constructor(x, z) {
-        this.x = x;           // col index
-        this.z = z;           // row index
+    constructor(x, z, floorNumber) {
+        this.x = x;                    // col index
+        this.z = z;                    // row index
+        this.floorNumber = floorNumber; // owning floor (set by FloorGrid)
         this.state = 'available'; // 'available' | 'occupied' | 'burned' | 'renovating'
         this.occupant = null; // TenantActor or null
         this.window = null;   // BuildingWindow (exterior cells only)
@@ -302,14 +344,14 @@ class BuildingWindow {
         this.npcMesh = null;      // GeometryBuilder humanoid visible through window (if occupied)
     }
     
+    // Hosing only reduces fireIntensity. The SimulationManager owns the
+    // lifecycle: when it sees an on_fire window hit 0 intensity it flips the
+    // window to 'extinguished', clears the activeFires entry, and schedules
+    // renovation — so there is a single source of truth (window.fireIntensity)
+    // and a single place that mutates fire/cell state (the sim tick).
     extinguish(dt) {
         if (this.state === 'on_fire') {
             this.fireIntensity = Math.max(0, this.fireIntensity - FIRE_EXTINGUISH_RATE * dt);
-            if (this.fireIntensity <= 0) {
-                this.state = 'extinguished';
-                // Mark cell for renovation
-                this.gridCell.state = 'burned';
-            }
         }
     }
     
@@ -417,11 +459,30 @@ class SimulationManager {
             }
         }
         
-        // 2. Grow and spread existing fires
+        // 2. Grow/spread existing fires. window.fireIntensity is the single
+        //    source of truth: the hose drains it in BuildingWindow.extinguish(),
+        //    this loop grows it. Three outcomes resolve a fire here:
+        //      - intensity <= 0  → player put it out  → 'extinguished' + renovate
+        //      - intensity >= 1  → fire won           → destroy cell
+        //      - otherwise       → still burning, may spread
         for (const fire of this.activeFires) {
-            fire.intensity = Math.min(1, fire.intensity + FIRE_GROWTH_RATE * dt);
+            const win = fire.cell.window;
+            win.fireIntensity = Math.min(1, win.fireIntensity + FIRE_GROWTH_RATE * dt);
             fire.spreadTimer += dt;
-            
+
+            if (win.fireIntensity <= 0) {
+                win.state = 'extinguished';
+                fire.resolved = true;
+                this.onExtinguished?.(fire.cell); // scoring hook (Game wires this up)
+                this._renovate(fire.cell);        // player-extinguished cells renovate too
+                continue;
+            }
+            if (win.fireIntensity >= 1.0) {
+                this._destroyCell(fire.cell);
+                fire.resolved = true;
+                continue;
+            }
+
             if (fire.spreadTimer >= FIRE_SPREAD_INTERVAL) {
                 for (const adj of this.building.adjacentCells(fire.cell)) {
                     if (!adj.isOnFire && adj.isOccupied && Math.random() < FIRE_SPREAD_CHANCE) {
@@ -430,12 +491,8 @@ class SimulationManager {
                 }
                 fire.spreadTimer = 0;
             }
-            
-            if (fire.intensity >= 1.0) {
-                this._destroyCell(fire.cell);
-            }
         }
-        this.activeFires = this.activeFires.filter(f => !f.cell.destroyed);
+        this.activeFires = this.activeFires.filter(f => !f.resolved);
         
         // 3. Process renovations
         for (const r of this.renovations) {
@@ -460,12 +517,19 @@ class SimulationManager {
     }
     
     _startFire(cell) {
-        this.activeFires.push({ cell, intensity: 0.15, spreadTimer: 0 });
+        // window.setOnFire() seeds fireIntensity (0.15) — the single source of truth.
+        this.activeFires.push({ cell, spreadTimer: 0, resolved: false });
         cell.window?.setOnFire();
     }
-    
-    _destroyCell(cell) {
+
+    _renovate(cell) {
+        // Schedule a burned/extinguished cell to be re-tenanted after RENOVATION_TIME.
         cell.state = 'burned';
+        cell.occupant = null;
+        this.renovations.push({ cell, timer: RENOVATION_TIME });
+    }
+
+    _destroyCell(cell) {
         cell.window?.setDestroyed();
         
         // Spawn evacuated NPC visuals at building entrance
@@ -475,11 +539,11 @@ class SimulationManager {
         //     with charred/dark patches on clothing (dark discolored boxes),
         //     slightly tilted pose, and partially transparent/white-tinted
         //     (soaked appearance)
-        //   - Text label: ActionSprite3D text "Thank You!" floating above head
-        //     (white, bold, fades after 3 seconds)
+        //   - Text label: "Thank You!" floating above head (white, bold, fades after 3s).
+        //     Drawn on the 2D guiCanvas at the head's projected screen position —
+        //     ActionSprite3D cannot render text.
         //   - They walk out from the building entrance and despawn after 5s
-        cell.occupant = null;
-        this.renovations.push({ cell, timer: RENOVATION_TIME });
+        this._renovate(cell);
     }
     
     _spawnMovingTruck(floorNumber) {
@@ -511,7 +575,9 @@ class SimulationManager {
 
 ## 9. NETWORKING (FireSession.js + FireContext.js)
 
-Follows the exact pattern from `C:\ActionEngineJS\demos\fpsexample\authoritativesim\`.
+Follows the standard authoritative-sim composition built on `actionengine/network/simulation/`
+(`ActionSimServer` / `ActionSimClient` / the transports). If a reference demo of this pattern
+is available in the upstream ActionEngineJS `demos/` tree, mirror its wiring.
 
 ### FireContext.js
 
@@ -551,10 +617,14 @@ class FireSession {
         this.localId = gui.getNetManager().peerId;
         this.isHost = isHost;
         
+        // Spawn points: two firefighters offset along the building front (X).
+        const localSpawn = new Vector3(BUILDING_WIDTH * 0.35, 0, BUILDING_FRONT_Z);
+        const guestSpawn = new Vector3(BUILDING_WIDTH * 0.65, 0, BUILDING_FRONT_Z);
+
         // Client prediction world
         this.clientWorld = new ActionPhysicsWorld3D();
         game.buildArenaGeometry(this.clientWorld);   // static building mesh
-        this.localController = new ActionFirefighterController(this.clientWorld, spawnPos);
+        this.localController = new ActionFirefighterController(this.clientWorld, localSpawn);
         
         const p2p = new ActionSimP2PTransport(gui.getNetManager());
         
@@ -562,7 +632,7 @@ class FireSession {
             // Server world (authoritative)
             this.serverWorld = new ActionPhysicsWorld3D();
             game.buildArenaGeometry(this.serverWorld);
-            this.hostController = new ActionFirefighterController(this.serverWorld, SPAWN);
+            this.hostController = new ActionFirefighterController(this.serverWorld, localSpawn);
             
             // Host's simulation (authoritative sim source)
             this.simulation = new SimulationManager(this.serverWorld.building);
@@ -630,7 +700,13 @@ class FireSession {
 
 ## 10. HOSE VISUAL (HoseVisual.js)
 
-Transparent blue spheres arranged along the parabolic arc:
+Blue spheres arranged along the parabolic arc.
+
+**Transparency caveat:** physics shapes / `RenderableObject` have **no `.alpha` property** — assigning
+`s.alpha = ...` (below) is a no-op and the spheres render opaque. To actually get translucency, route
+these through the renderer's transparent path (`TransparentObjectRenderer3D`) or render the stream as an
+`ActionSprite3D` image quad with alpha. Treat the `.alpha` writes below as intent, not a working API. The
+simplest correct approach: toggle visibility (include/exclude from the render list) instead of fading alpha.
 
 ```javascript
 class HoseVisual {
@@ -643,12 +719,20 @@ class HoseVisual {
         }
     }
     
+    // Projectile motion parameterized by FLIGHT TIME (not distance). The stream
+    // leaves the nozzle at HOSE_SPEED along (aimAngle) in the X-up / Z-forward
+    // plane and falls under HOSE_GRAVITY. We march `tau` from 0 up to the time
+    // the unobstructed arc returns to origin height, so the parabola is real.
+    // The endStep raycast samples the SAME equations for hit detection.
     update(origin, aimAngle, active) {
+        const vy = Math.sin(aimAngle) * HOSE_SPEED;
+        const vz = Math.cos(aimAngle) * HOSE_SPEED;
+        const flightTime = (2 * vy) / HOSE_GRAVITY || 0; // time to fall back to start height
         for (let i = 0; i < this.segments.length; i++) {
-            const t = i / this.segments.length * HOSE_MAX_DISTANCE;
+            const tau = (i / (this.segments.length - 1)) * flightTime;
             const px = origin.x;
-            const py = origin.y + Math.sin(aimAngle) * t - 0.5 * HOSE_GRAVITY * t * t;
-            const pz = origin.z + Math.cos(aimAngle) * t;
+            const py = origin.y + vy * tau - 0.5 * HOSE_GRAVITY * tau * tau;
+            const pz = origin.z + vz * tau;
             this.segments[i].transform.position.set(px, py, pz);
             this.segments[i].alpha = active ? 0.6 - i * 0.03 : 0;
         }
@@ -754,7 +838,7 @@ A bikini-clad NPC walks across the screen periodically, following the original g
 - When vendor is on screen and player is within interaction range (8 units horizontally, same floor):
   - HUD shows "Press E to buy beer (100 pts)"
   - On E press: score -= BEER_COST, PE = min(PE_MAX, PE + BEER_PE_RESTORE)
-  - Vendor says "Thanks, honey!" — floating text label (white, 2s duration)
+  - Vendor says "Thanks, honey!" — floating text on the guiCanvas overlay (white, 2s duration)
 - Only one vendor at a time
 
 ---
@@ -806,10 +890,9 @@ class ScoreManager {
     
     addExtinguish() {
         this.combo++;
-        this.score += SCORE_EXTINGUISH;
-        if (this.combo % COMBO_BONUS_INTERVAL === 0) {
-            this.score += SCORE_EXTINGUISH * (this.combo / COMBO_BONUS_INTERVAL);
-        }
+        // Original (game.js): each extinguish = 100 + floor(combo/3)*25.
+        // The combo tier adds a FLAT 25 per tier, not 100*(combo/3).
+        this.score += SCORE_EXTINGUISH + Math.floor(this.combo / COMBO_BONUS_INTERVAL) * COMBO_TIER_BONUS;
     }
     
     addCivilianSaved() {
@@ -819,9 +902,7 @@ class ScoreManager {
     
     addPrincessRescued() {
         this.princessesRescued++;
-        this.score += SCORE_PRINCESS_RESCUED;
-        // +500 bonus per princess
-        this.score += 500;
+        this.score += SCORE_PRINCESS_RESCUED; // 500 per princess
     }
     
     addBirdSaved() {
@@ -834,13 +915,19 @@ class ScoreManager {
     
     resetCombo() { this.combo = 0; }
     
+    // Original ranks the player on a BONUS-AUGMENTED score, not raw score:
+    //   final = score + peopleSaved*50 + princessesRescued*200
+    getFinalScore() {
+        return this.score + this.peopleSaved * 50 + this.princessesRescued * 200;
+    }
+
+    // Thresholds/names match game.js HERO_RANKS exactly.
     getRank() {
-        if (this.score >= 5000) return "LEGENDARY HERO";
-        if (this.score >= 3000) return "FIRE HERO";
-        if (this.score >= 2000) return "VALIANT";
-        if (this.score >= 1000) return "BRAVE";
-        if (this.score >= 500)  return "GALLANT";
-        if (this.score >= 100)  return "ASPIRING";
+        const s = this.getFinalScore();
+        if (s >= 5000) return "LEGENDARY HERO";
+        if (s >= 3500) return "TRUE HERO";
+        if (s >= 2000) return "BRAVE";
+        if (s >= 1000) return "TRYING";
         return "DISGRACEFUL";
     }
 }
@@ -884,35 +971,37 @@ class Game {
         this._setupMenu();
     }
     
-    action_update(dt) {
+    // ENGINE HOOKS (verified against demo.js / core/app.js):
+    //   - action_update()              — variable-rate, NO dt arg (compute your own if needed)
+    //   - action_fixed_update(dt)      — fixed timestep; run physics + sim + netcode HERE
+    //   - action_draw()                — NO alpha arg; render + HUD
+    // The engine drives the fixed timestep for us — do NOT manually call fixedTick from
+    // action_update (the previous design bypassed the engine's fixed clock).
+    action_update() {
         switch (this.state) {
             case 'menu': this._updateMenu(); break;
-            case 'game': this._updateGame(dt); break;
+            case 'game': this._handleGameInput(); break; // input sampling only; sim runs in fixed_update
             case 'paused': this._updatePaused(); break;
             case 'over': this._updateOver(); break;
         }
     }
-    
+
+    action_fixed_update(dt) {
+        if (this.state === 'game') this._updateGame(dt);
+    }
+
     _updateGame(dt) {
-        // Input capture (keyboard, mouse, gamepad)
-        this._handleGameInput();
-        
         // Fixed tick via context (handles offline OR networked)
         this.context.fixedTick(dt);
         
-        // Firefighter hose logic
+        // Firefighter hose logic — the hose only drains intensity. The
+        // SimulationManager decides when a window is fully extinguished and
+        // calls back via onExtinguished (wired in enterSinglePlayer), so scoring
+        // happens exactly once per cell regardless of how many hits landed.
         if (this.controller.hoseActive) {
-            // Raycast against windows
             const hit = this._hoseRaycast();
             if (hit && hit.window && hit.window.state === 'on_fire') {
                 hit.window.extinguish(dt);
-                if (hit.window.state === 'extinguished') {
-                    this.score.addExtinguish();
-                    // Bonus if civilian was in that cell
-                    if (hit.cell.occupant) {
-                        this.score.addCivilianSaved();
-                    }
-                }
             }
         }
         
@@ -925,7 +1014,7 @@ class Game {
         this._spawnTimedEvents(dt);
     }
     
-    action_draw(alpha) {
+    action_draw() {
         // Update camera position based on building height
         this._updateCamera();
         
@@ -948,7 +1037,8 @@ class Game {
         // Ground floor fire check
         const groundFloor = this.building.floors[0];
         for (const fire of this.simulation.activeFires) {
-            if (fire.cell.floor.floorNumber === 0 && fire.intensity >= LOSS_GROUND_FLOOR_THRESHOLD) {
+            if (fire.cell.floorNumber === 0 &&
+                fire.cell.window.fireIntensity >= LOSS_GROUND_FLOOR_THRESHOLD) {
                 return true;
             }
         }
@@ -964,6 +1054,7 @@ class Game {
                 }
             }
         }
+        if (totalWindows === 0) return false;
         return (burningWindows / totalWindows) >= LOSS_MAX_WINDOWS_ON_FIRE;
     }
     
@@ -971,16 +1062,21 @@ class Game {
         this.state = 'game';
         this.world = new ActionPhysicsWorld3D();
         
-        // Generate building
+        // Generate building (generate(seed, floorCount))
         const seed = Date.now(); // unique each game
-        this.building = new BuildingGenerator(seed).generate(INITIAL_FLOORS);
+        this.building = new BuildingGenerator().generate(seed, INITIAL_FLOORS);
         this.building.buildMeshes(this.world); // static collision + visuals
         
-        // Create firefighter
+        // Create firefighter at the building front, ground floor, centered in X
+        const spawnPos = new Vector3(BUILDING_WIDTH / 2, 0, BUILDING_FRONT_Z);
         this.controller = new ActionFirefighterController(this.world, spawnPos);
         
-        // Create simulation
+        // Create simulation + wire scoring callback
         this.simulation = new SimulationManager(this.building);
+        this.simulation.onExtinguished = (cell) => {
+            this.score.addExtinguish();
+            if (cell.occupant) this.score.addCivilianSaved(); // bonus if someone was inside
+        };
         
         // Set context
         this.context = new OfflineContext(this);
@@ -1013,7 +1109,7 @@ class Game {
 | `ActionPhysicsMesh3D` | `physics/3D/shapes/actionphysicsmesh3D.js` | Building static collider |
 | `ActionPhysicsPlane3D` | `physics/3D/shapes/actionphysicsplane3D.js` | Ground plane |
 | `GeometryBuilder` | `geometry/geometrybuilder.js` | Building mesh + character meshes |
-| `ActionSprite3D` | `rendering/actionsprite3D.js` | Fire overlay, smoke, particles, text labels ONLY |
+| `ActionSprite3D` | `rendering/actionsprite3D.js` | Image sprites only (needs base64Data) — fire/smoke/particles. NO text; labels go on guiCanvas |
 | `ProgramManager` | `gl/programmanager.js` | Register custom fire shader |
 | `ActionLightingProfile` | `rendering/lighting/actionlightingprofiles.js` | Scene lighting config |
 | `ActionNetManagerP2P` | `network/client/ActionNetManagerP2P.js` | P2P room joining |
@@ -1022,7 +1118,7 @@ class Game {
 | `ActionSimClient` | `network/simulation/ActionSimClient.js` | Prediction + reconciliation |
 | `ActionSimP2PTransport` | `network/simulation/ActionSimP2PTransport.js` | P2P transport |
 | `ActionSimLoopbackTransport` | `network/simulation/ActionSimLoopbackTransport.js` | Host loopback |
-| `ActionSimCompositeTransport` | `network/simulation/ActionSimCompositeTransport.js` | Combined transport |
+| `ActionSimCompositeTransport` | defined INSIDE `network/simulation/ActionSimLoopbackTransport.js` (no standalone file) | Combined transport |
 | `SyncSystem` | `network/client/SyncSystem.js` | Building state sync (1Hz) |
 | `ActionInputHandler` | `input/inputhandler.js` | Input capture |
 | `ActionAudioManager` | `sound/audiomanager.js` | Sound effects |
